@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>FramePort.Setup</AssemblyName>
+    <RootNamespace>TransVfpack.Installer</RootNamespace>
+    <Product>帧舟 VFPack / FramePort 安装程序</Product>
+    <Description>FramePort 用户级离线安装与卸载向导</Description>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon Condition="Exists('../../assets/FramePort.ico')">../../assets/FramePort.ico</ApplicationIcon>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <RuntimeFrameworkVersion>9.0.11</RuntimeFrameworkVersion>
+    <SelfContained>true</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <PublishTrimmed>false</PublishTrimmed>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <PayloadZip Condition="'$(PayloadZip)' == ''">$(MSBuildThisFileDirectory)../../local-only/staging/installer/payload.zip</PayloadZip>
+    <PayloadIndex Condition="'$(PayloadIndex)' == ''">$(MSBuildThisFileDirectory)../../local-only/staging/installer/payload.json</PayloadIndex>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="$(PayloadZip)" LogicalName="FramePort.Payload.zip" Condition="Exists('$(PayloadZip)')" />
+    <EmbeddedResource Include="$(PayloadIndex)" LogicalName="FramePort.Payload.json" Condition="Exists('$(PayloadIndex)')" />
+  </ItemGroup>
+</Project>

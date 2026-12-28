@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <UseWPF>true</UseWPF>
+    <AssemblyName>FramePort</AssemblyName>
+    <RootNamespace>TransVfpack.App</RootNamespace>
+    <Product>帧舟 VFPack / FramePort</Product>
+    <Description>VFPack 原始图像与标注批量转换工具</Description>
+    <ApplicationIcon>../../assets/FramePort.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../TransVfpack.Core/TransVfpack.Core.csproj" />
+  </ItemGroup>
+</Project>

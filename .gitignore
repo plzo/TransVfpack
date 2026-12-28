@@ -1,0 +1,7 @@
+local-only/
+.agent-artifacts/
+.vs/
+*.user
+*.suo
+**/bin/
+**/obj/
