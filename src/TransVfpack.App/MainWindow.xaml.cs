@@ -30,6 +30,15 @@ public partial class MainWindow : Window
 
     public ObservableCollection<InputFileItem> InputFiles => _inputFiles;
     private bool IsBusy => _isAdding || _isConverting;
+    private bool IsDatasetMode => DatasetModeRadio.IsChecked == true;
+
+    private void InputMode_Changed(object sender, RoutedEventArgs e)
+    {
+        if (!_viewReady || IsBusy) return;
+        _inputFiles.Clear(); _knownFiles.Clear();
+        if (IsDatasetMode) LabelMeRadio.IsChecked = true;
+        UpdateControls();
+    }
 
     public MainWindow()
     {
@@ -47,9 +56,11 @@ public partial class MainWindow : Window
     {
         if (((App)Application.Current).SmokeTestImagePath is not { } screenshotPath)
         {
-            // Opening a vfpack with the executable also populates the normal UI.
+            // A source/label directory passed to the executable opens dataset mode.
             var inputPaths = Environment.GetCommandLineArgs().Skip(1)
                 .Where(path => !path.StartsWith("--", StringComparison.Ordinal)).ToArray();
+            if (inputPaths.Length == 1 && Directory.Exists(Path.Combine(inputPaths[0], "source"))
+                && Directory.Exists(Path.Combine(inputPaths[0], "label"))) DatasetModeRadio.IsChecked = true;
             if (inputPaths.Length > 0)
             {
                 _activeOperation = AddPathsAsync(inputPaths);
@@ -124,14 +135,28 @@ public partial class MainWindow : Window
         if (IsBusy || _smokeTestMode) return;
         var dialog = new OpenFolderDialog
         {
-            Title = "选择包含 .vfpack 的文件夹",
-            Multiselect = true
+            Title = IsDatasetMode ? "选择同时包含 source 和 label 的数据集目录" : "选择包含 .vfpack 的文件夹",
+            Multiselect = !IsDatasetMode
         };
         if (dialog.ShowDialog(this) == true) _activeOperation = AddPathsAsync(dialog.FolderNames);
     }
 
     private async Task AddPathsAsync(string[] paths)
     {
+        if (IsDatasetMode)
+        {
+            if (paths.Length != 1 || !Directory.Exists(Path.Combine(paths[0], "source")) || !Directory.Exists(Path.Combine(paths[0], "label")))
+            {
+                ShowMessage("请选择一个同时包含 source 和 label 的数据集目录。", MessageBoxImage.Warning);
+                return;
+            }
+            string directory = Path.GetFullPath(paths[0]);
+            _inputFiles.Clear(); _knownFiles.Clear(); _knownFiles.Add(directory);
+            _inputFiles.Add(new InputFileItem(directory));
+            AddLog($"目录模式输入：{directory}；目标固定 LabelMe，AQIMG 按页解析，普通图片与已有 JSON 按需复制。");
+            UpdateControls();
+            return;
+        }
         var recursive = RecursiveCheckBox.IsChecked == true;
         _isAdding = true;
         using var cancellation = new CancellationTokenSource();
@@ -327,7 +352,9 @@ public partial class MainWindow : Window
         var formats = BothFormatsRadio.IsChecked == true
             ? LabelFormats.AqLabel | LabelFormats.LabelMe
             : AqLabelRadio.IsChecked == true ? LabelFormats.AqLabel : LabelFormats.LabelMe;
-        var options = new ConversionOptions(_inputFiles.Select(item => item.FullPath).ToArray(), outputPath, formats);
+        var options = new ConversionOptions(_inputFiles.Select(item => item.FullPath).ToArray(), outputPath, formats,
+            SplitPagesCheckBox.IsChecked == true ? MultiPageExportMode.Split : MultiPageExportMode.Preserve);
+        var datasetOptions = IsDatasetMode ? new DatasetConversionOptions(_inputFiles[0].FullPath, outputPath) : null;
         var openWhenFinished = OpenWhenFinishedCheckBox.IsChecked == true;
         using var cancellation = new CancellationTokenSource();
         _operationCts = cancellation;
@@ -339,7 +366,7 @@ public partial class MainWindow : Window
         ConversionProgressBar.IsIndeterminate = true;
         StatusText.Text = "正在转换";
         ProgressText.Text = "正在读取样本";
-        DetailText.Text = "正在读取 VFPack 数据，请稍候…";
+        DetailText.Text = datasetOptions != null ? "解析 AQIMG/AQLABEL 并复制普通图片/已有 LabelMe…" : "正在读取 VFPack 数据，请稍候…";
         AddLog($"开始转换：{_inputFiles.Count} 个文件 → {outputPath}");
 
         var progress = new Progress<ConversionProgress>(update =>
@@ -349,7 +376,10 @@ public partial class MainWindow : Window
         });
         try
         {
-            var result = await new ConversionService().ConvertAsync(options, progress, cancellation.Token);
+            var service = new ConversionService();
+            var result = datasetOptions != null
+                ? await service.ConvertDatasetAsync(datasetOptions, progress, cancellation.Token)
+                : await service.ConvertAsync(options, progress, cancellation.Token);
             HandleResult(result, outputPath, openWhenFinished);
         }
         catch (OperationCanceledException)
@@ -391,7 +421,7 @@ public partial class MainWindow : Window
         StatusText.Text = result.Cancelled ? "已取消" : !result.Success ? "转换存在未完成项" :
             result.TotalSamples == 0 ? "未发现可转换样本" : result.Warnings.Count > 0 ? "转换完成，含警告" : "转换完成";
         ProgressText.Text = $"{result.ConvertedSamples:N0} / {result.TotalSamples:N0} 个样本";
-        DetailText.Text = $"完成 {result.ConvertedSamples:N0} 个样本 · 错误 {result.Errors.Count:N0} 项 · 警告 {result.Warnings.Count:N0} 项 · 详见 report.json";
+        DetailText.Text = $"完成 {result.ConvertedSamples:N0} 个样本 · {result.Samples.Sum(s => s.Images.Count):N0} 个图像文件 / {result.Samples.Sum(s => s.Pages):N0} 个源页 · 错误 {result.Errors.Count:N0} 项 · 详见 report.json";
         AddLog($"{StatusText.Text}：{result.ConvertedSamples}/{result.TotalSamples} 个样本，错误 {result.Errors.Count} 项，警告 {result.Warnings.Count} 项。");
         foreach (var issue in result.Errors) AddLog(FormatIssue("错误", issue));
         foreach (var issue in result.Warnings) AddLog(FormatIssue("警告", issue));
@@ -474,7 +504,13 @@ public partial class MainWindow : Window
         InputButtons.IsEnabled = canEdit;
         InputListBox.IsEnabled = canEdit;
         OutputControls.IsEnabled = canEdit;
-        FormatControls.IsEnabled = canEdit;
+        FormatControls.IsEnabled = canEdit && !IsDatasetMode;
+        SplitPagesCheckBox.IsEnabled = canEdit && !IsDatasetMode;
+        VfpackModeRadio.IsEnabled = DatasetModeRadio.IsEnabled = canEdit;
+        AddFilesButton.Visibility = IsDatasetMode ? Visibility.Collapsed : Visibility.Visible;
+        RecursiveCheckBox.Visibility = IsDatasetMode ? Visibility.Collapsed : Visibility.Visible;
+        AddFolderButton.Content = IsDatasetMode ? "选择 source / label 目录" : "添加文件夹";
+        InputHintText.Text = IsDatasetMode ? "选择含 source 与 label 的文件夹；输出 LabelMe" : "添加 .vfpack 文件，或拖入文件与文件夹";
         OpenWhenFinishedCheckBox.IsEnabled = canEdit;
         InputCountText.Text = $"{_inputFiles.Count:N0} 个文件";
         EmptyInputHint.Visibility = _inputFiles.Count == 0 ? Visibility.Visible : Visibility.Collapsed;

@@ -7,7 +7,7 @@ namespace TransVfpack.Core;
 
 public sealed partial class ConversionService
 {
-    private sealed record SamplePlan(uint Id, ImageMetadata? Info, string RelativePath, string? Error);
+    private sealed record SamplePlan(uint Id, ImageMetadata? Info, IReadOnlyList<ImageOutputPlan> Images, string? Error);
     private sealed class PackPlan(string path, int ordinal)
     {
         public string Path { get; } = path;
@@ -42,7 +42,7 @@ public sealed partial class ConversionService
             {
                 token.ThrowIfCancellationRequested();
                 progress?.Report(new(0, 0, $"检查数据包 {i + 1}/{files.Length}：{Path.GetFileName(files[i])}"));
-                var plan = Scan(files[i], i + 1, result);
+                var plan = Scan(files[i], i + 1, result, options.MultiPageMode);
                 plans.Add(plan);
                 result.TotalSamples += plan.Samples.Count;
             }
@@ -91,7 +91,7 @@ public sealed partial class ConversionService
         return result;
     }
 
-    private static PackPlan Scan(string path, int ordinal, ConversionResult result)
+    private static PackPlan Scan(string path, int ordinal, ConversionResult result, MultiPageExportMode mode)
     {
         var pack = new PackPlan(path, ordinal);
         try
@@ -136,27 +136,42 @@ public sealed partial class ConversionService
                 {
                     var info = CerealReader.ReadImageInfo(Read(zip, $"image_infos/{id}"));
                     string name = OriginalName(info.FilePath);
-                    if (!zip.Entries.Any(e => e.FullName == $"images/{id}"))
-                        throw new InvalidDataException("包内缺少原始图像（导出 vfpack 时可能未包含图像）。");
+                    var imageEntry = zip.GetEntry($"images/{id}")
+                        ?? throw new InvalidDataException("包内缺少原始图像（导出 vfpack 时可能未包含图像）。");
+                    string? encodedExtension = null;
+                    if (info.Channels.Count == 1 && ImageOutputPlanner.IsJpeg(Path.GetExtension(name)))
+                    {
+                        // Inspect only the container header during planning; full data and
+                        // CRC checks still run on export. Do not decompress each image twice.
+                        using var stream = imageEntry.Open();
+                        var header = new byte[8];
+                        int length = stream.ReadAtLeast(header, header.Length, throwOnEndOfStream: false);
+                        encodedExtension = ImageOutputPlanner.EncodedExtension(header.AsSpan(0, length));
+                    }
                     if (index.TryGetValue(id, out string? fingerprint) && fingerprint != info.Fingerprint)
                         throw new InvalidDataException("图像指纹与样本索引不一致。");
-                    pack.Samples.Add(new(id, info, name, null));
+                    pack.Samples.Add(new(id, info, ImageOutputPlanner.Plan(name, info, mode, encodedExtension), null));
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException)
-                { pack.Samples.Add(new(id, null, "", ex.Message)); }
+                { pack.Samples.Add(new(id, null, [], ex.Message)); }
             }
-            // Collisions are based on stems, not extensions: x.png and x.tif
-            // would otherwise overwrite the same x.aqlabel / x.json.
+            // Plan final names before collision detection: both a TIFF fallback and
+            // generated __page-N names may collide with another sample's real name.
             var duplicates = pack.Samples.Where(s => s.Error == null)
-                .GroupBy(s => Path.GetFileNameWithoutExtension(s.RelativePath), StringComparer.OrdinalIgnoreCase)
-                .Where(g => g.Count() > 1).SelectMany(g => g).Select(s => s.Id).ToHashSet();
+                .SelectMany(s => s.Images.Select(image => (s.Id, Stem: Path.GetFileNameWithoutExtension(image.RelativePath))))
+                .GroupBy(x => x.Stem, StringComparer.OrdinalIgnoreCase)
+                .Where(g => g.Count() > 1).SelectMany(g => g).Select(x => x.Id).ToHashSet();
             for (int i = 0; i < pack.Samples.Count; i++)
             {
                 var sample = pack.Samples[i];
                 if (duplicates.Contains(sample.Id))
                 {
-                    pack.Samples[i] = sample with { RelativePath = Path.Combine($"sample-{sample.Id}", sample.RelativePath) };
-                    result.Warnings.Add(new(path, sample.Id, "原始主文件名重复，已使用 sample-ID 子目录隔离，未更改文件名。"));
+                    pack.Samples[i] = sample with
+                    {
+                        Images = sample.Images.Select(image => image with
+                        { RelativePath = Path.Combine($"sample-{sample.Id}", image.RelativePath) }).ToArray()
+                    };
+                    result.Warnings.Add(new(path, sample.Id, "输出主文件名重复，已使用 sample-ID 子目录隔离，未覆盖任何图像或标注。"));
                 }
             }
             if (ids.Count == 0) result.Warnings.Add(new(path, null, "数据包没有样本。"));
@@ -182,33 +197,44 @@ public sealed partial class ConversionService
         var tools = pack.Columns.Select(Tool).Distinct(StringComparer.Ordinal).ToArray();
         if (tools.Length == 0) tools = [""];
         string prefix = manyPacks ? $"pack-{pack.Ordinal:000}" : "";
-        string relative = Path.Combine(prefix, sample.RelativePath);
         var pending = new List<(string Temp, string Final)>();
         var committed = new List<string>();
-        string imagePath = Path.Combine(result.OutputDirectory, "source", relative);
+        var images = new List<ConvertedImage>();
         var labels = new List<string>();
+        var notices = new List<string>();
         try
         {
             token.ThrowIfCancellationRequested();
-            string imageTemp = Stage(imagePath, pending);
-            var imageResult = ImageExporter.Export(Read(zip, $"images/{sample.Id}"), imageTemp, info);
-            foreach (string tool in tools)
+            byte[] encoded = Read(zip, $"images/{sample.Id}");
+            if (sample.Images.Count > 1)
+                notices.Add("已按源页序拆分图像，__page-N 为本工具生成的1起始编号；每页标注是原样本共享坐标标注的副本，不表示恢复了独立页标注或未保存的原始页文件名。");
+            foreach (var image in sample.Images)
             {
-                var toolColumns = columns.Where(c => Tool(c.Name) == tool).ToArray();
-                if (!toolColumns.Any(c => LabelWriters.Role(c.Name) == "truth" && c.Present))
-                    result.Warnings.Add(new(pack.Path, sample.Id, $"工具 {tool} 没有 truth 数据，已输出空常规标注；不是已确认的负样本。"));
-                foreach (var c in toolColumns.Where(c => LabelWriters.Role(c.Name) is not ("truth" or "mask" or "tagged_polygons") && c.Regions.Count > 0))
-                    result.Warnings.Add(new(pack.Path, sample.Id, $"{c.Name} 不是 truth，仅保存在标注扩展字段中，未混入真值。"));
-                string toolDir = tools.Length > 1 ? $"tool-{Array.IndexOf(tools, tool) + 1:00}" : "";
-                string stem = Path.Combine(result.OutputDirectory, "label", toolDir, prefix,
-                    Path.ChangeExtension(sample.RelativePath, null));
-                string type = pack.ToolTypes.GetValueOrDefault(tool, "Unknown");
-                if (type == "Unknown") result.Warnings.Add(new(pack.Path, sample.Id, $"工具 {tool} 类型未知，AQLABEL dataset_type=Unknown。"));
-                if (options.Formats.HasFlag(LabelFormats.AqLabel))
-                    LabelFile(stem + ".aqlabel", LabelWriters.AqLabel(info, type, toolColumns), pending, labels);
-                if (options.Formats.HasFlag(LabelFormats.LabelMe))
-                    LabelFile(stem + ".json", LabelWriters.LabelMe(info,
-                        Path.GetRelativePath(Path.GetDirectoryName(stem)!, imagePath), toolColumns), pending, labels);
+                token.ThrowIfCancellationRequested();
+                string imagePath = Path.Combine(result.OutputDirectory, "source", prefix, image.RelativePath);
+                string imageTemp = Stage(imagePath, pending);
+                var imageResult = ImageExporter.Export(encoded, imageTemp, info, image.SourcePageIndex);
+                images.Add(new(Path.GetRelativePath(result.OutputDirectory, imagePath), image.SourcePages, imageResult.Hash));
+                if (image.Notice != null) notices.Add(image.Notice);
+                var pageContext = new PageContext(image.SourcePageIndex is int index ? index + 1 : null, info.Channels.Count);
+                foreach (string tool in tools)
+                {
+                    var toolColumns = columns.Where(c => Tool(c.Name) == tool).ToArray();
+                    if (!toolColumns.Any(c => LabelWriters.Role(c.Name) == "truth" && c.Present))
+                        notices.Add($"工具 {tool} 没有 truth 数据，已输出空常规标注；不是已确认的负样本。");
+                    foreach (var c in toolColumns.Where(c => LabelWriters.Role(c.Name) is not ("truth" or "mask" or "tagged_polygons") && c.Regions.Count > 0))
+                        notices.Add($"{c.Name} 不是 truth，仅保存在标注扩展字段中，未混入真值。");
+                    string toolDir = tools.Length > 1 ? $"tool-{Array.IndexOf(tools, tool) + 1:00}" : "";
+                    string stem = Path.Combine(result.OutputDirectory, "label", toolDir, prefix,
+                        Path.ChangeExtension(image.RelativePath, null));
+                    string type = pack.ToolTypes.GetValueOrDefault(tool, "Unknown");
+                    if (type == "Unknown") notices.Add($"工具 {tool} 类型未知，AQLABEL dataset_type=Unknown。");
+                    if (options.Formats.HasFlag(LabelFormats.AqLabel))
+                        LabelFile(stem + ".aqlabel", LabelWriters.AqLabel(info, type, toolColumns, pageContext), pending, labels);
+                    if (options.Formats.HasFlag(LabelFormats.LabelMe))
+                        LabelFile(stem + ".json", LabelWriters.LabelMe(info,
+                            Path.GetRelativePath(Path.GetDirectoryName(stem)!, imagePath), toolColumns, pageContext), pending, labels);
+                }
             }
             token.ThrowIfCancellationRequested();
             foreach (var item in pending)
@@ -217,10 +243,10 @@ public sealed partial class ConversionService
                 committed.Add(item.Final);
             }
             result.Samples.Add(new(pack.Path, sample.Id, info.FilePath,
-                Path.GetRelativePath(result.OutputDirectory, imagePath),
-                labels.Select(p => Path.GetRelativePath(result.OutputDirectory, p)).ToArray(),
+                images[0].Path, labels.Select(p => Path.GetRelativePath(result.OutputDirectory, p)).ToArray(),
                 columns.Where(c => LabelWriters.Role(c.Name) == "truth").Sum(c => c.Regions.Count),
-                imageResult.Pages, imageResult.Hash));
+                info.Channels.Count, images[0].Sha256) { Images = images });
+            foreach (string notice in notices.Distinct()) result.Warnings.Add(new(pack.Path, sample.Id, notice));
         }
         catch
         {
@@ -298,7 +324,7 @@ public sealed partial class ConversionService
         var text = new StringBuilder();
         text.AppendLine(result.Cancelled ? "转换已取消（已完成的样本予以保留）" : result.Success ? "转换完成" : "转换结束，存在失败或异常，请核对");
         text.AppendLine($"样本总数：{result.TotalSamples}；成功：{result.ConvertedSamples}；错误：{result.Errors.Count}；提示：{result.Warnings.Count}");
-        text.AppendLine("图像在 source，标注在 label；文件名保留原名，详细对应关系见 report.json。");
+        text.AppendLine($"图像文件：{result.Samples.Sum(s => s.Images.Count)}；源图像页：{result.Samples.Sum(s => s.Pages)}。图像在 source，标注在 label；多页回退/拆分及完整对应关系见 report.json。");
         foreach (var item in result.Errors) text.AppendLine($"[错误] {Path.GetFileName(item.Package)} / {item.SampleId}：{item.Message}");
         foreach (var item in result.Warnings) text.AppendLine($"[提示] {Path.GetFileName(item.Package)} / {item.SampleId}：{item.Message}");
         return text.ToString();

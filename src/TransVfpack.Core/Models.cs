@@ -3,13 +3,22 @@ namespace TransVfpack.Core;
 [Flags]
 public enum LabelFormats { AqLabel = 1, LabelMe = 2 }
 
+public enum MultiPageExportMode { Preserve = 0, Split = 1 }
+
 public sealed record ConversionOptions(IReadOnlyList<string> InputFiles, string OutputDirectory,
-    LabelFormats Formats = LabelFormats.AqLabel | LabelFormats.LabelMe);
+    LabelFormats Formats = LabelFormats.AqLabel | LabelFormats.LabelMe,
+    MultiPageExportMode MultiPageMode = MultiPageExportMode.Preserve);
 
 public sealed record ConversionProgress(int Completed, int Total, string Message);
 public sealed record ConversionIssue(string Package, uint? SampleId, string Message);
+public sealed record ConvertedImage(string Path, IReadOnlyList<int> SourcePages, string Sha256);
 public sealed record ConvertedSample(string Package, uint SampleId, string OriginalPath,
-    string ImagePath, IReadOnlyList<string> LabelPaths, int Regions, int Pages, string Sha256);
+    string ImagePath, IReadOnlyList<string> LabelPaths, int Regions, int Pages, string Sha256)
+{
+    // Keep ImagePath/Sha256 for existing report consumers; Images covers every output.
+    public IReadOnlyList<ConvertedImage> Images { get; init; } = [];
+}
+public sealed record PageContext(int? PageNumber, int SourcePageCount);
 
 public sealed class ConversionResult
 {

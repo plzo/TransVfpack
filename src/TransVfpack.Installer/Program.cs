@@ -32,6 +32,7 @@ internal sealed class InstallerWindow : Window
     private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 16, 0, 10) };
     private readonly ProgressBar _progress = new() { Height = 8, Minimum = 0, Maximum = 100 };
     private readonly bool _uninstall;
+    private readonly bool _upgrade;
     private int _step;
     private bool _busy;
 
@@ -39,7 +40,9 @@ internal sealed class InstallerWindow : Window
     {
         _uninstall = args.Length >= 2 && args[0].Equals("--uninstall", StringComparison.OrdinalIgnoreCase);
         _path.Text = _uninstall ? args[1] : InstallerOperations.GetDefaultInstallPath();
-        Title = _uninstall ? "FramePort / 帧舟 VFPack — 卸载" : "FramePort / 帧舟 VFPack — 安装向导";
+        _upgrade = !_uninstall && InstallerOperations.HasRegisteredInstallation();
+        Title = _uninstall ? "FramePort / 帧舟 VFPack — 卸载" : _upgrade
+            ? "FramePort / 帧舟 VFPack — 原目录更新" : "FramePort / 帧舟 VFPack — 安装向导";
         Width = 660;
         Height = 430;
         ResizeMode = ResizeMode.NoResize;
@@ -97,14 +100,17 @@ internal sealed class InstallerWindow : Window
         }
         else if (_step == 0)
         {
-            AddText("欢迎使用安装向导", 20);
-            AddText("将 VFPack 转换为原始图像与 AQLABEL / LabelMe 标注。\n\n此安装包包含完整运行环境，无需安装 .NET、Python 或其他软件。仅为当前用户安装，不请求管理员权限，不访问网络。\n\n点击“下一步”选择安装目录。");
-            _next.Content = "下一步";
+            AddText(_upgrade ? "已找到原安装，直接更新" : "欢迎使用安装向导", 20);
+            AddText(_upgrade
+                ? "将直接更新到原安装目录，无需卸载或重新选择位置：\n" + _path.Text + "\n\n请先关闭 FramePort。更新会保留图像、标注及其他用户文件，失败时回滚本次程序文件更改。\n\n点击“在原目录更新”开始。"
+                : "将 VFPack 转换为原始图像与 AQLABEL / LabelMe 标注。\n\n此安装包包含完整运行环境，无需安装 .NET、Python 或其他软件。仅为当前用户安装，不请求管理员权限，不访问网络。\n\n点击“下一步”选择安装目录。");
+            _next.Content = _upgrade ? "在原目录更新" : "下一步";
+            _next.Width = _upgrade ? 130 : 100;
         }
         else
         {
             AddText("选择安装位置", 20);
-            AddText("请选择全新的目录。为保护已有文件，不支持覆盖安装或原地升级；升级时请先卸载，或选择其他新目录。");
+            AddText("已安装时自动沿用登记目录，安全校验通过后原位升级；首次安装请选择全新目录。升级仅替换未修改的程序文件，不删除图像、标注、配置或其他用户数据。请先关闭正在运行的 FramePort。");
             var row = new DockPanel { Margin = new Thickness(0, 12, 0, 8) };
             var browse = new Button { Content = "浏览…", Padding = new Thickness(12, 5, 12, 5), Margin = new Thickness(8, 0, 0, 0) };
             DockPanel.SetDock(browse, Dock.Right);
@@ -113,7 +119,7 @@ internal sealed class InstallerWindow : Window
             row.Children.Add(_path);
             browse.Click += (_, _) =>
             {
-                var picker = new OpenFolderDialog { Title = "选择父文件夹，安装到其下新建的 FramePort 目录" };
+                var picker = new OpenFolderDialog { Title = "选择父文件夹（已有安装请保留预填位置）" };
                 if (picker.ShowDialog(this) == true) _path.Text = Path.Combine(picker.FolderName, "FramePort");
             };
             _page.Children.Add(row);
@@ -127,7 +133,7 @@ internal sealed class InstallerWindow : Window
     private async Task NextAsync()
     {
         if (_step == 3) { Close(); return; }
-        if (!_uninstall && _step == 0) { _step = 1; ShowPage(); return; }
+        if (!_uninstall && !_upgrade && _step == 0) { _step = 1; ShowPage(); return; }
         var requestedPath = _path.Text;
         _busy = true;
         _next.IsEnabled = _back.IsEnabled = false;
@@ -183,7 +189,17 @@ internal sealed class InstallManifest
     public string Product { get; set; } = "FramePort";
     public string InstallDirectory { get; set; } = string.Empty;
     public List<PayloadFile> Files { get; set; } = new();
+    public PayloadFile? Uninstaller { get; set; }
     public List<string> Shortcuts { get; set; } = new();
+}
+
+internal sealed class InstallChange
+{
+    public string Relative { get; init; } = string.Empty;
+    public PayloadFile After { get; set; } = new();
+    public PayloadFile? Before { get; init; }
+    public string? BackupPath { get; set; }
+    public bool Written { get; set; }
 }
 
 internal static class InstallerOperations
@@ -191,20 +207,40 @@ internal static class InstallerOperations
     private const string RegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\FramePort";
     private const string ManifestName = "frameport.install.json";
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true, PropertyNameCaseInsensitive = true };
+    private static string InstallerDisplayVersion => Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? throw new IOException("无法读取安装包版本。");
 
-    internal static string GetDefaultInstallPath() => Directory.Exists(@"D:\") ? @"D:\software\FramePort" : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FramePort");
+    internal static bool HasRegisteredInstallation()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(RegistryPath);
+        return key is not null;
+    }
+
+    internal static string GetDefaultInstallPath()
+    {
+        // Opening the wizard is read-only; registration changes only after an explicit install.
+        try { if (GetRegisteredInstallPath() is { } registered) return registered; }
+        catch { /* An unreadable/stale registration is checked again and blocks actual installation. */ }
+        return Directory.Exists(@"D:\") ? @"D:\yang.xie\software\FramePort" : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "FramePort");
+    }
+
+    private static string? GetRegisteredInstallPath()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(RegistryPath);
+        if (key is null) return null;
+        if (key.GetValue("InstallLocation") is not string location) throw new IOException("FramePort 安装登记缺少有效目录，请先检查原安装，未改动文件。");
+        return NormalizeInstallPath(location);
+    }
 
     internal static string Install(string requestedPath, Action<string, int> report)
     {
         var destination = NormalizeInstallPath(requestedPath);
         var parent = Directory.GetParent(destination)?.FullName ?? throw new IOException("安装目录无效。");
         EnsureSafePath(destination);
-        if (Directory.Exists(destination) || File.Exists(destination)) throw new IOException("目录已存在。为避免覆盖已有安装或其他文件，请选择全新的目录；不支持原地升级。");
-        using (var existing = Registry.CurrentUser.OpenSubKey(RegistryPath))
-        {
-            if (existing is not null) throw new IOException("当前用户已登记 FramePort 安装。请先通过系统“应用和功能”卸载旧版本，再安装到新目录。");
-        }
+        var registered = GetRegisteredInstallPath();
+        if (registered is not null && !PathsEqual(registered, destination)) throw new IOException("当前用户已有 FramePort 安装，请保留原登记目录进行升级：\n" + registered);
         var index = ReadPayloadIndex();
+        if (registered is not null) return Upgrade(destination, index, report);
+        if (Directory.Exists(destination) || File.Exists(destination)) throw new IOException("目录已存在但未登记为本产品安装。为保护已有文件，请选择全新目录；不会接管任意已有目录。");
         Directory.CreateDirectory(parent);
         EnsureSafePath(parent);
         var staging = Path.Combine(parent, ".FramePort-installing-" + Guid.NewGuid().ToString("N"));
@@ -218,6 +254,7 @@ internal static class InstallerOperations
             report("正在校验并解压程序文件…", 10);
             ExtractPayload(staging, index, report);
             File.Copy(processPath, Path.Combine(staging, "Uninstall.exe"), false);
+            manifest.Uninstaller = DescribeFile(Path.Combine(staging, "Uninstall.exe"), "Uninstall.exe");
             WriteManifest(staging, manifest);
             EnsureSafePath(destination);
             report("正在放置安装目录…", 80);
@@ -240,6 +277,218 @@ internal static class InstallerOperations
             }
             catch { }
             throw new IOException("安装未完成：" + ex.Message + "\n如目录中残留文件，请检查后手动处理：" + cleanupRoot, ex);
+        }
+    }
+
+    private static string Upgrade(string destination, PayloadIndex index, Action<string, int> report)
+    {
+        if (!Directory.Exists(destination)) throw new IOException("已登记的安装目录不存在，请先检查原安装，未改动文件。");
+        var (previous, manifestSnapshot) = ReadUpgradeManifest(destination);
+        var previousFiles = previous.Files.ToDictionary(f => f.Path, StringComparer.OrdinalIgnoreCase);
+        var workspace = Path.Combine(Directory.GetParent(destination)!.FullName, ".FramePort-updating-" + Guid.NewGuid().ToString("N"));
+        var staging = Path.Combine(workspace, "new");
+        var backup = Path.Combine(workspace, "backup");
+        var changes = new List<InstallChange>();
+        var createdDirectories = new List<string>();
+        var committed = false;
+        var retainBackups = false;
+        try
+        {
+            EnsureSafePath(workspace);
+            Directory.CreateDirectory(staging);
+            EnsureSafePath(staging);
+            report("正在完整校验新版程序，原安装尚未改动…", 5);
+            ExtractPayload(staging, index, report);
+            var processPath = Environment.ProcessPath ?? throw new IOException("无法定位安装程序自身。");
+            EnsureSafePath(processPath);
+            var uninstaller = SafeChild(staging, "Uninstall.exe");
+            File.Copy(processPath, uninstaller, false);
+            var manifest = new InstallManifest { InstallDirectory = destination, Files = index.Files, Uninstaller = DescribeFile(uninstaller, "Uninstall.exe"), Shortcuts = new List<string>(previous.Shortcuts) };
+            WriteManifest(staging, manifest);
+
+            // New index restricts replaceable paths, not old hashes; validate old bytes against OLD manifest.
+            foreach (var file in index.Files)
+            {
+                previousFiles.TryGetValue(file.Path, out var oldFile);
+                changes.Add(PlanChange(destination, file, oldFile));
+            }
+            var oldUninstallerPath = SafeChild(destination, "Uninstall.exe");
+            EnsureSafePath(oldUninstallerPath);
+            // 1.0.0 omitted this hash. Only an already-registered, manifest-validated installation
+            // gets the legacy exception: snapshot and back up its Uninstall.exe before replacing it.
+            var oldUninstaller = previous.Uninstaller ?? (File.Exists(oldUninstallerPath) ? DescribeFile(oldUninstallerPath, "Uninstall.exe") : null);
+            changes.Add(PlanChange(destination, manifest.Uninstaller!, oldUninstaller));
+            changes.Add(PlanChange(destination, DescribeFile(SafeChild(staging, ManifestName), ManifestName), manifestSnapshot));
+            if (GetRegisteredInstallPath() is not { } registered || !PathsEqual(registered, destination)) throw new IOException("安装登记已变化，未改动原安装，请重新运行安装包。");
+
+            // All existing targets are backed up before the first replacement.
+            report("正在备份原程序文件…", 77);
+            foreach (var change in changes.Where(c => c.Before is not null))
+            {
+                var target = SafeChild(destination, change.Relative);
+                VerifyUnchangedTarget(target, change.Before);
+                var copy = SafeChild(backup, change.Relative);
+                Directory.CreateDirectory(Path.GetDirectoryName(copy)!);
+                EnsureSafePath(copy);
+                File.Copy(target, copy, false);
+                if (!FileMatches(copy, change.Before!)) throw new IOException("原程序在备份期间发生变化：" + change.Relative);
+                change.BackupPath = copy;
+            }
+            report("正在更新程序文件，请勿关闭安装包…", 82);
+            foreach (var change in changes)
+            {
+                var target = SafeChild(destination, change.Relative);
+                VerifyUnchangedTarget(target, change.Before);
+                CreateTrackedParents(target, createdDirectories);
+                EnsureSafePath(target);
+                File.Move(SafeChild(staging, change.Relative), target, change.Before is not null);
+                change.Written = true;
+            }
+            committed = true;
+            try
+            {
+                report("正在更新快捷方式和当前用户卸载信息…", 95);
+                var warnings = CreateShortcuts(destination, manifest);
+                WriteManifest(destination, manifest);
+                RegisterUninstall(destination);
+                return warnings.Count == 0 ? "升级完成，已沿用原安装目录；图像、标注、配置和其他用户文件均保留。"
+                    : "升级完成，用户数据均保留。以下快捷方式未创建：\n" + string.Join("\n", warnings);
+            }
+            catch (Exception ex)
+            {
+                // Files are complete: report incomplete registration accurately rather than fake rollback/success.
+                throw new IOException("程序文件已升级完成，用户数据均保留，但快捷方式或卸载登记未完成。请关闭软件后重新运行安装包修复登记。\n" + ex.Message, ex);
+            }
+        }
+        catch (Exception ex) when (!committed)
+        {
+            var problems = RollbackUpgrade(destination, changes, createdDirectories);
+            retainBackups = problems.Count != 0;
+            throw new IOException("升级未完成。请关闭正在运行的 FramePort（包括命令行及卸载程序）后重试，不会自动终止任何进程。\n" + ex.Message
+                + (retainBackups ? "\n部分文件无法安全回滚，已保留备份，请勿删除：" + backup + "\n" + string.Join("\n", problems)
+                    : "\n本次已写入的程序文件已回滚；未删除用户数据。"), ex);
+        }
+        finally { if (!retainBackups) CleanupUpgradeWorkspace(workspace, index); }
+    }
+
+    private static (InstallManifest Manifest, PayloadFile Snapshot) ReadUpgradeManifest(string root)
+    {
+        var path = SafeChild(root, ManifestName);
+        EnsureSafePath(path);
+        if (!File.Exists(path) || new FileInfo(path).Length > 16 * 1024 * 1024) throw new IOException("已登记目录缺少有效安装清单，拒绝覆盖任何文件。");
+        var bytes = File.ReadAllBytes(path);
+        var manifest = JsonSerializer.Deserialize<InstallManifest>(bytes, JsonOptions) ?? throw new InvalidDataException("原安装清单损坏。");
+        if (manifest.FormatVersion != 1 || manifest.Product != "FramePort" || !PathsEqual(manifest.InstallDirectory, root)
+            || manifest.Files is null || manifest.Files.Count == 0 || manifest.Files.Count > 20000 || manifest.Shortcuts is null || manifest.Shortcuts.Count > 2)
+            throw new InvalidDataException("原安装清单与本产品或登记目录不匹配，拒绝升级。");
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var file in manifest.Files)
+        {
+            if (!ValidFileDescription(file) || !seen.Add(file.Path) || file.Path.Equals(ManifestName, StringComparison.OrdinalIgnoreCase) || file.Path.Equals("Uninstall.exe", StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("原安装清单包含无效或重复的程序文件。");
+        }
+        if (!seen.Contains("FramePort.exe") || !seen.Contains("FramePort.Cli.exe")
+            || manifest.Shortcuts.Any(p => !ShortcutLocations().Any(allowed => PathsEqual(p, allowed)))
+            || (manifest.Uninstaller is not null && (!ValidFileDescription(manifest.Uninstaller) || !manifest.Uninstaller.Path.Equals("Uninstall.exe", StringComparison.OrdinalIgnoreCase))))
+            throw new InvalidDataException("原安装清单不完整或包含无效卸载程序/快捷方式。");
+        return (manifest, new PayloadFile { Path = ManifestName, Length = bytes.LongLength, Sha256 = Convert.ToHexString(SHA256.HashData(bytes)) });
+    }
+
+    private static bool ValidFileDescription(PayloadFile? file) => file is not null && ValidRelative(file.Path) && file.Length >= 0 && file.Sha256 is { Length: 64 } && file.Sha256.All(Uri.IsHexDigit);
+
+    private static PayloadFile DescribeFile(string path, string relative)
+    {
+        EnsureSafePath(path);
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        return new PayloadFile { Path = relative, Length = stream.Length, Sha256 = Convert.ToHexString(SHA256.HashData(stream)) };
+    }
+
+    private static InstallChange PlanChange(string root, PayloadFile after, PayloadFile? allowedBefore)
+    {
+        var target = SafeChild(root, after.Path);
+        EnsureSafePath(target);
+        if (Directory.Exists(target)) throw new IOException("目标程序路径已是目录，拒绝覆盖：" + after.Path);
+        PayloadFile? before = null;
+        if (File.Exists(target))
+        {
+            if (allowedBefore is null || !FileMatches(target, allowedBefore)) throw new IOException("文件不属于原程序清单或已被修改，拒绝覆盖：" + after.Path);
+            before = allowedBefore;
+        }
+        return new InstallChange { Relative = after.Path, After = after, Before = before };
+    }
+
+    private static void VerifyUnchangedTarget(string path, PayloadFile? before)
+    {
+        EnsureSafePath(path);
+        if (Directory.Exists(path) || (before is null ? File.Exists(path) : !File.Exists(path) || !FileMatches(path, before)))
+            throw new IOException("目标文件发生变化，已停止以保护用户文件：" + path);
+    }
+
+    private static void CreateTrackedParents(string path, List<string> created)
+    {
+        var pending = new Stack<string>();
+        for (var parent = Path.GetDirectoryName(path); parent is not null && !Directory.Exists(parent); parent = Path.GetDirectoryName(parent))
+        {
+            EnsureSafePath(parent);
+            if (File.Exists(parent)) throw new IOException("程序子目录被文件占用：" + parent);
+            pending.Push(parent);
+        }
+        while (pending.TryPop(out var directory))
+        {
+            EnsureSafePath(directory);
+            Directory.CreateDirectory(directory);
+            created.Add(directory);
+            EnsureSafePath(directory);
+        }
+    }
+
+    private static List<string> RollbackUpgrade(string root, List<InstallChange> changes, List<string> createdDirectories)
+    {
+        var problems = new List<string>();
+        foreach (var change in changes.Where(c => c.Written).Reverse())
+        {
+            try
+            {
+                var target = SafeChild(root, change.Relative);
+                EnsureSafePath(target);
+                if (Directory.Exists(target) || (File.Exists(target) && !FileMatches(target, change.After))) throw new IOException("文件已变化，未覆盖：" + change.Relative);
+                if (change.Before is not null)
+                {
+                    if (change.BackupPath is null) throw new IOException("缺少回滚备份：" + change.Relative);
+                    EnsureSafePath(change.BackupPath);
+                    if (!FileMatches(change.BackupPath, change.Before)) throw new IOException("回滚备份校验失败：" + change.Relative);
+                    File.Move(change.BackupPath, target, true);
+                }
+                else if (File.Exists(target)) File.Delete(target);
+            }
+            catch (Exception ex) { problems.Add(ex.Message); }
+        }
+        foreach (var directory in createdDirectories.AsEnumerable().Reverse())
+        {
+            try { EnsureSafePath(directory); if (Directory.Exists(directory) && !Directory.EnumerateFileSystemEntries(directory).Any()) Directory.Delete(directory, false); } catch { }
+        }
+        return problems;
+    }
+
+    private static void CleanupUpgradeWorkspace(string workspace, PayloadIndex index)
+    {
+        // Only known workspace files and their empty parents; never recurse-delete user trees.
+        var relatives = index.Files.Select(f => f.Path).Concat(new[] { "Uninstall.exe", ManifestName }).ToArray();
+        var directories = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { workspace };
+        foreach (var area in new[] { "new", "backup" })
+        {
+            var root = Path.Combine(workspace, area);
+            directories.Add(root);
+            foreach (var relative in relatives)
+            {
+                var file = SafeChild(root, relative);
+                try { EnsureSafePath(file); if (File.Exists(file)) File.Delete(file); } catch { }
+                for (var parent = Path.GetDirectoryName(file); parent is not null && !PathsEqual(parent, workspace); parent = Path.GetDirectoryName(parent)) directories.Add(parent);
+            }
+        }
+        foreach (var directory in directories.OrderByDescending(p => p.Length))
+        {
+            try { EnsureSafePath(directory); if (Directory.Exists(directory) && !Directory.EnumerateFileSystemEntries(directory).Any()) Directory.Delete(directory, false); } catch { }
         }
     }
 
@@ -375,7 +624,9 @@ internal static class InstallerOperations
             current = Path.Combine(current, part);
             try
             {
-                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) throw new IOException("路径包含重解析点，为避免误删或越界已停止：" + current);
+                var attributes = File.GetAttributes(current);
+                if ((attributes & FileAttributes.ReparsePoint) != 0) throw new IOException("路径包含重解析点，为避免误删或越界已停止：" + current);
+                if ((attributes & FileAttributes.Directory) == 0 && !PathsEqual(current, full)) throw new IOException("程序路径的父目录被文件占用：" + current);
             }
             catch (FileNotFoundException) { }
             catch (DirectoryNotFoundException) { }
@@ -419,7 +670,7 @@ internal static class InstallerOperations
                 shortcut.WorkingDirectory = root;
                 shortcut.Description = "帧舟 FramePort VFPack 转换工具";
                 shortcut.Save();
-                manifest.Shortcuts.Add(path);
+                if (!manifest.Shortcuts.Any(p => PathsEqual(p, path))) manifest.Shortcuts.Add(path);
                 WriteManifest(root, manifest);
             }
             catch { warnings.Add(path); }
@@ -455,10 +706,10 @@ internal static class InstallerOperations
     private static void RegisterUninstall(string root)
     {
         using var key = Registry.CurrentUser.CreateSubKey(RegistryPath, true) ?? throw new IOException("无法登记当前用户卸载信息。");
-        key.SetValue("DisplayName", "FramePort / 帧舟 VFPack");
-        key.SetValue("DisplayVersion", "1.0.0");
-        key.SetValue("Publisher", "FramePort");
         key.SetValue("InstallLocation", root);
+        key.SetValue("DisplayName", "FramePort / 帧舟 VFPack");
+        key.SetValue("DisplayVersion", InstallerDisplayVersion);
+        key.SetValue("Publisher", "FramePort");
         key.SetValue("DisplayIcon", Path.Combine(root, "FramePort.exe"));
         key.SetValue("UninstallString", "\"" + Path.Combine(root, "Uninstall.exe") + "\" --uninstall \"" + root + "\"");
         key.SetValue("NoModify", 1, RegistryValueKind.DWord);

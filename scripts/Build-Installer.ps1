@@ -4,6 +4,9 @@ param()
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+[xml]$buildProperties = Get-Content -LiteralPath (Join-Path $root 'Directory.Build.props') -Raw
+$version = [string]$buildProperties.Project.PropertyGroup.Version
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Directory.Build.props must contain a stable x.y.z Version.' }
 $portableScript = Join-Path $PSScriptRoot 'Build-Portable.ps1'
 $local = Join-Path $root 'local-only'
 $release = Join-Path $local 'release'
@@ -12,7 +15,7 @@ $payloadRoot = Join-Path $staging 'payload'
 $payloadZip = Join-Path $staging 'payload.zip'
 $payloadIndex = Join-Path $staging 'payload.json'
 $installerOutput = Join-Path $staging 'publish'
-$setup = Join-Path $release 'FramePort-1.0.0-win-x64-setup.exe'
+$setup = Join-Path $release ('FramePort-' + $version + '-win-x64-setup.exe')
 $oldLocation = Get-Location
 $previousEnvironment = @{}
 foreach ($name in @('NUGET_PACKAGES', 'NUGET_HTTP_CACHE_PATH', 'DOTNET_CLI_HOME', 'DOTNET_SKIP_FIRST_TIME_EXPERIENCE', 'DOTNET_CLI_TELEMETRY_OPTOUT', 'DOTNET_NOLOGO')) {
@@ -31,7 +34,7 @@ try {
     & $portableScript -NoArchive
     if ($LASTEXITCODE -ne 0) { throw ('Portable build failed with exit code ' + $LASTEXITCODE) }
 
-    $portable = Join-Path $release 'FramePort-1.0.0-win-x64-portable'
+    $portable = Join-Path $release ('FramePort-' + $version + '-win-x64-portable')
     if (-not (Test-Path -LiteralPath (Join-Path $portable 'FramePort.exe') -PathType Leaf)) { throw 'Portable output is incomplete.' }
     if (-not (Test-Path -LiteralPath (Join-Path $portable 'FramePort.Cli.exe') -PathType Leaf)) { throw 'Portable CLI output is incomplete.' }
     $readme = Join-Path $root 'README.md'
@@ -53,7 +56,7 @@ try {
     $files = Get-ChildItem -LiteralPath $payloadRoot -Recurse -File | ForEach-Object {
         [PSCustomObject]@{ Path = $_.FullName.Substring($payloadRoot.Length).TrimStart('\', '/').Replace('\', '/'); Length = $_.Length; Sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
     }
-    $indexJson = [PSCustomObject]@{ FormatVersion = 1; Product = 'FramePort'; Version = '1.0.0'; Files = @($files) } | ConvertTo-Json -Depth 5
+    $indexJson = [PSCustomObject]@{ FormatVersion = 1; Product = 'FramePort'; Version = $version; Files = @($files) } | ConvertTo-Json -Depth 5
     [IO.File]::WriteAllText($payloadIndex, $indexJson, (New-Object System.Text.UTF8Encoding($false)))
 
     $cache = Join-Path $local 'nuget\packages'
@@ -68,7 +71,7 @@ try {
     $env:DOTNET_NOLOGO = '1'
     $project = Join-Path $root 'src\TransVfpack.Installer\TransVfpack.Installer.csproj'
     Invoke-Dotnet -Arguments @('restore', $project, '-r', 'win-x64', '--source', $emptySource, '--ignore-failed-sources', '-p:RuntimeFrameworkVersion=9.0.11', '-p:TargetLatestRuntimePatch=false', '-p:SelfContained=true', '-p:NuGetAudit=false')
-    Invoke-Dotnet -Arguments @('publish', $project, '--no-restore', '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true', '-o', $installerOutput, '-p:RuntimeFrameworkVersion=9.0.11', '-p:TargetLatestRuntimePatch=false', '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:PublishTrimmed=false', '-p:Version=1.0.0', '-p:NuGetAudit=false')
+    Invoke-Dotnet -Arguments @('publish', $project, '--no-restore', '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true', '-o', $installerOutput, '-p:RuntimeFrameworkVersion=9.0.11', '-p:TargetLatestRuntimePatch=false', '-p:PublishSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:PublishTrimmed=false', ('-p:Version=' + $version), '-p:NuGetAudit=false')
     $published = Join-Path $installerOutput 'FramePort.Setup.exe'
     if (-not (Test-Path -LiteralPath $published -PathType Leaf)) { throw 'Installer publish did not produce FramePort.Setup.exe.' }
     if (Test-Path -LiteralPath $setup) { Remove-Item -LiteralPath $setup -Force }

@@ -4,9 +4,12 @@ param([switch]$NoArchive)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+[xml]$buildProperties = Get-Content -LiteralPath (Join-Path $root 'Directory.Build.props') -Raw
+$version = [string]$buildProperties.Project.PropertyGroup.Version
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Directory.Build.props must contain a stable x.y.z Version.' }
 $local = Join-Path $root 'local-only'
 $release = Join-Path $local 'release'
-$portable = Join-Path $release 'FramePort-1.0.0-win-x64-portable'
+$portable = Join-Path $release ('FramePort-' + $version + '-win-x64-portable')
 $work = Join-Path $local ('staging\portable-' + [Guid]::NewGuid().ToString('N'))
 $previousPackages = $env:NUGET_PACKAGES
 $previousCliHome = $env:DOTNET_CLI_HOME
@@ -57,7 +60,7 @@ try {
         }
     }
 
-    $common = @('-c', 'Release', '-r', 'win-x64', '--self-contained', 'true', '-p:RuntimeFrameworkVersion=9.0.11', '-p:TargetLatestRuntimePatch=false', '-p:NuGetAudit=false', '-p:PublishTrimmed=false', '-p:PublishSingleFile=false', '-p:Version=1.0.0', '-p:RestoreIgnoreFailedSources=true')
+    $common = @('-c', 'Release', '-r', 'win-x64', '--self-contained', 'true', '-p:RuntimeFrameworkVersion=9.0.11', '-p:TargetLatestRuntimePatch=false', '-p:NuGetAudit=false', '-p:PublishTrimmed=false', '-p:PublishSingleFile=false', ('-p:Version=' + $version), '-p:RestoreIgnoreFailedSources=true')
     $appOutput = Join-Path $work 'app'
     $cliOutput = Join-Path $work 'cli'
     $projects = @(
@@ -91,7 +94,7 @@ try {
     Move-Item -LiteralPath $merged -Destination $portable
     if (-not $NoArchive) {
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        $zip = Join-Path $release 'FramePort-1.0.0-win-x64-portable.zip'
+        $zip = Join-Path $release ('FramePort-' + $version + '-win-x64-portable.zip')
         $temporaryZip = Join-Path $work 'portable.zip'
         [IO.Compression.ZipFile]::CreateFromDirectory($portable, $temporaryZip, [IO.Compression.CompressionLevel]::Optimal, $false)
         Move-Item -LiteralPath $temporaryZip -Destination $zip -Force

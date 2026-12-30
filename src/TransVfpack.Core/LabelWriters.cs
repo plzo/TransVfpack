@@ -12,7 +12,8 @@ internal static class LabelWriters
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
-    public static byte[] AqLabel(ImageMetadata image, string toolType, IReadOnlyList<LabelColumn> columns)
+    public static byte[] AqLabel(ImageMetadata image, string toolType, IReadOnlyList<LabelColumn> columns,
+        PageContext? pageContext = null)
     {
         var p = new ProtoWriter();
         int dataset = toolType switch
@@ -59,7 +60,7 @@ internal static class LabelWriters
         }
         // Preserve all columns, train/test tags, IDs and extra fields; unknown Any
         // payload is valid protobuf BytesValue and does not affect older readers.
-        p.Extension(15, "vfpack", new { image, toolType, columns });
+        p.Extension(15, "vfpack", new { image, toolType, columns, pageContext });
         return p.ToArray();
     }
 
@@ -84,7 +85,9 @@ internal static class LabelWriters
     }
     internal static string Role(string column) => column[(column.LastIndexOf('/') + 1)..];
 
-    public static byte[] LabelMe(ImageMetadata image, string relativeImage, IReadOnlyList<LabelColumn> columns)
+    public static byte[] LabelMe(ImageMetadata image, string relativeImage, IReadOnlyList<LabelColumn> columns,
+        PageContext? pageContext = null, IReadOnlyDictionary<string, bool>? imageFlags = null,
+        object? sourceAnnotation = null)
     {
         var shapes = new List<object>();
         int group = 0;
@@ -120,13 +123,13 @@ internal static class LabelWriters
         return JsonSerializer.SerializeToUtf8Bytes(new
         {
             version = "5.5.0",
-            flags = new Dictionary<string, bool>(),
+            flags = imageFlags ?? new Dictionary<string, bool>(),
             shapes,
             imagePath = relativeImage.Replace('\\', '/'),
             imageData = (string?)null,
             imageHeight = (int)image.Height,
             imageWidth = (int)image.Width,
-            vfpack = new { image, columns }
+            vfpack = new { image, columns, pageContext, sourceAnnotation }
         }, JsonOptions);
     }
 
